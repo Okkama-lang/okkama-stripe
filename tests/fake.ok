@@ -1,0 +1,210 @@
+module fake;
+
+// A fake of the Stripe API for the tests: Checkout Sessions, a PaymentIntent
+// and refunds, with idempotency keys kept the way Stripe keeps them (a
+// repeated key with the same parameters replays the first answer, with other
+// parameters it is an idempotency_error). Scenarios by value: unit_amount
+// 4040 records the session, then stalls two seconds before answering (an
+// ambiguous timeout); 5000 answers 500; a success_url with "rate" answers
+// 429; the PaymentIntent pi_card is declined.
+
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "http/message" take Request, Response;
+import "http/method" take Method;
+import "http/status" take StatusCode;
+import "http/body" take BytesBody;
+import "http/header" take Headers, Header;
+import "url/query" take ParsedQuery, QueryParameters;
+import "strings/parse" take Number;
+import "encoding/utf" take Utf8Encoded;
+import "async/atomic" take Atomic;
+import "time/clock" take Timing;
+import "time/duration" take Duration;
+
+// The fake API.
+object FakeStripe does Handling {
+    has clock is Timing;
+    has seen is Atomic<@string>;
+    has kept is Atomic<@string>;
+    has sessions is Atomic<int>;
+    has refunded is Atomic<bool>;
+
+    // A fake that waits on clock when it stalls.
+    FakeStripe(clock is Timing) {
+        self.clock = clock;
+        let empty is @string = [];
+        seen = Atomic(empty);
+        kept = Atomic(empty);
+        sessions = Atomic(0);
+        refunded = Atomic(false);
+    }
+
+    // The requests so far: "METHOD path idempotency-key body".
+    seen() is @string {
+        seen.value();
+    }
+
+    // How many Checkout Sessions were created.
+    sessions() is int {
+        sessions.value();
+    }
+
+    // Answers by path and parameters.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.text(1048576);
+        let headers = request::Head::headers;
+        let path = request::Head::target.path();
+        let posting = request::Head::method == Method.post;
+        let key = headers.maybe("Idempotency-Key").text() else "";
+        let verb = if posting: "POST" else: "GET";
+        seen.replace(seen.value() + [verb + " " + path + " " + key + " " + body]);
+        if (headers.maybe("Authorization").text() else "") != "Bearer sk_test_fake" {
+            return self.json(
+                401,
+                "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Invalid API Key provided: sk_test_****\"}}",
+                false
+            );
+        }
+        if posting && key != "" {
+            let earlier = kept.value().filter() -> entry {
+                entry.split("\t")[0] == key;
+            };
+            if earlier.size() > 0 {
+                let parts = earlier[0].split("\t");
+                if parts[1] != path + "?" + body {
+                    return self.json(
+                        400,
+                        "{\"error\":{\"type\":\"idempotency_error\",\"message\":\"Keys for idempotent requests can only be used with the same parameters they were first used with.\"}}",
+                        false
+                    );
+                }
+                return self.json(
+                    Number(parts[2]).int(),
+                    parts[3],
+                    true
+                );
+            }
+        }
+        if posting && path == "/v1/checkout/sessions" {
+            return await self.checkout(key, path + "?" + body, ParsedQuery(body).parameters());
+        }
+        if posting && path == "/v1/refunds" {
+            return self.refund(
+                key,
+                path + "?" + body,
+                ParsedQuery(body).parameters().text("payment_intent")
+            );
+        }
+        if path == "/v1/checkout/sessions/cs_test_paid" {
+            return self.json(
+                200,
+                "{\"id\":\"cs_test_paid\",\"object\":\"checkout.session\",\"url\":null,\"status\":\"complete\",\"payment_status\":\"paid\",\"payment_intent\":\"pi_test_1\",\"client_reference_id\":\"order-7\",\"amount_total\":2000}",
+                false
+            );
+        }
+        if path == "/v1/payment_intents/pi_test_1" {
+            return self.json(
+                200,
+                "{\"id\":\"pi_test_1\",\"object\":\"payment_intent\",\"status\":\"succeeded\",\"amount\":2000,\"amount_received\":2000,\"currency\":\"usd\"}",
+                false
+            );
+        }
+        self.json(
+            404,
+            "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"resource_missing\",\"param\":\"id\",\"message\":\"No such object: '" +
+                path + "'\"}}",
+            false
+        );
+    }
+
+    hidden async checkout(
+        key is string,
+        signature is string,
+        form is QueryParameters
+    ) is HandlingResult {
+        let amount = form.maybe("line_items[0][price_data][unit_amount]").text() else "0";
+        if form.text("success_url").contains("rate") {
+            return self.json(
+                429,
+                "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"rate_limit\",\"message\":\"Too many requests\"}}",
+                false
+            );
+        }
+        if amount == "5000" {
+            return self.json(
+                500,
+                "{\"error\":{\"type\":\"api_error\",\"message\":\"Something went wrong on Stripe's end.\"}}",
+                false
+            );
+        }
+        sessions.replace(sessions.value() + 1);
+        let id = "cs_test_" + sessions.value().string();
+        let quantity = form.maybe("line_items[0][quantity]").text() else "1";
+        let total = Number(amount).int() * Number(quantity).int();
+        let reference = form.maybe("client_reference_id").text() else "";
+        let answer = "{\"id\":\"" + id +
+            "\",\"object\":\"checkout.session\",\"url\":\"https://checkout.stripe.com/c/pay/" + id +
+            "\",\"status\":\"open\",\"payment_status\":\"unpaid\",\"payment_intent\":null,\"client_reference_id\":\"" +
+            reference + "\",\"amount_total\":" + total.string() + "}";
+        self.kept_answer(key, signature, 200, answer);
+        if amount == "4040" {
+            await clock.wait(Duration(seconds: 2.rat()));
+        }
+        self.json(200, answer, false);
+    }
+
+    hidden refund(key is string, signature is string, intent is string) is HandlingResult {
+        if intent == "pi_card" {
+            let declined = "{\"error\":{\"type\":\"card_error\",\"code\":\"card_declined\",\"decline_code\":\"insufficient_funds\",\"message\":\"Your card has insufficient funds.\"}}";
+            self.kept_answer(key, signature, 402, declined);
+            return self.json(402, declined, false);
+        }
+        if intent != "pi_test_1" {
+            return self.json(
+                400,
+                "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"resource_missing\",\"param\":\"payment_intent\",\"message\":\"No such payment_intent: '" +
+                    intent + "'\"}}",
+                false
+            );
+        }
+        if refunded.value() {
+            let twice = "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"charge_already_refunded\",\"message\":\"Charge ch_1 has already been refunded.\"}}";
+            self.kept_answer(key, signature, 400, twice);
+            return self.json(400, twice, false);
+        }
+        refunded.replace(true);
+        let answer = "{\"id\":\"re_test_1\",\"object\":\"refund\",\"status\":\"succeeded\",\"amount\":2000,\"payment_intent\":\"pi_test_1\",\"failure_reason\":null}";
+        self.kept_answer(key, signature, 200, answer);
+        self.json(200, answer, false);
+    }
+
+    hidden kept_answer(
+        key is string,
+        signature is string,
+        status is int,
+        answer is string
+    ) is void {
+        if key != "" {
+            kept.replace(
+                kept.value() + [key + "\t" + signature + "\t" + status.string() + "\t" + answer]
+            );
+        }
+    }
+
+    hidden json(status is int, text is string, replayed is bool) is HandlingResult {
+        let marked is @Header = if replayed: [
+            Header(name: "Idempotent-Replayed", value: "true")
+        ] else: [];
+        ResponseHandling(
+            Response(
+                status: StatusCode(status).status(),
+                content: BytesBody(
+                    bytes: Utf8Encoded(text).bytes(),
+                    media_type: "application/json"
+                ),
+                headers: Headers(entries: marked + [Header(name: "Request-Id", value: "req_test")])
+            )
+        );
+    }
+}

@@ -1,0 +1,6 @@
+# Test servers' scratch, Blade output, local checks
+.test/
+target/
+pkg/
+pkg.blade-new/
+.DS_Store

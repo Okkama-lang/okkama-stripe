@@ -1,0 +1,380 @@
+module payments_suite;
+
+// The client against the fake of tests/fake.ok on 127.0.0.1: Checkout,
+// idempotent retries, an ambiguous timeout retried with its key, refunds
+// (a duplicate, a second one, a declined one), failures, and a webhook
+// endpoint with duplicate deliveries, a forged signature and failed work.
+// No real key and no network beyond 127.0.0.1.
+
+import "fake" take FakeStripe;
+import "pkg/stripe/src/stripe" take Stripe, CheckoutRequest, CheckoutItem, StripeFailure,
+    SessionStatus, PaymentState, RefundRequest, RefundStatus, StripeWebhook, StripeWebhookHandling,
+    StripeEventHandling, StripeEvent, ProcessedEvents;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "http/handler" take Handling;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/body" take BytesBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "net/tcp" take TcpListening;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/secret" take SecretBytes;
+import "encoding/utf" take Utf8Encoded;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+
+hidden object Fixture {
+    has server is HttpServer;
+    has api is FakeStripe;
+
+    Fixture(server is HttpServer, api is FakeStripe) {
+        self.server = server;
+        self.api = api;
+    }
+
+    stripe(key is string, timeout is Duration) is Stripe {
+        Stripe(
+            key: key,
+            base: "http://127.0.0.1:" + server::Local::port.string(),
+            client: HttpClient(endpoints: LoopbackEndpoints()),
+            timeout: timeout
+        );
+    }
+
+    stripe() is Stripe {
+        self.stripe("sk_test_fake", Duration(seconds: 10.rat()));
+    }
+
+    api() is FakeStripe {
+        api;
+    }
+
+    async close() is void {
+        await server.drain(limit: Duration(seconds: 10.rat()));
+    }
+}
+
+hidden object Servers {
+    Servers();
+
+    async started(handling is Handling) is HttpServer {
+        HttpServer(
+            listener: await TcpListening(port: 0).listener(),
+            handling: handling,
+            policy: ServerPolicy(),
+            clock: SystemClock()
+        ).started();
+    }
+
+    async fake() is Fixture {
+        let api = FakeStripe(SystemClock());
+        Fixture(server: await self.started(api), api: api);
+    }
+}
+
+hidden object Order {
+    Order();
+
+    checkout(amount is int, success is string) is CheckoutRequest {
+        CheckoutRequest(
+            items: [
+                CheckoutItem(name: "T-shirt", unit_amount: amount, currency: "usd", quantity: 2)
+            ],
+            success_url: success,
+            cancel_url: "https://example.com/back",
+            reference: "order-7"
+        );
+    }
+
+    checkout(amount is int) is CheckoutRequest {
+        self.checkout(amount, "https://example.com/ok");
+    }
+}
+
+// The failure a call ends in, as text.
+hidden object Outcome {
+    Outcome();
+
+    async of_checkout(stripe is Stripe, request is CheckoutRequest, key is string) is string {
+        try {
+            (await stripe.checkout(request: request, idempotency_key: key)).id();
+        }
+        catch failure is StripeFailure {
+            Outcome().text(failure);
+        };
+    }
+
+    async of_refund(stripe is Stripe, request is RefundRequest, key is string) is string {
+        try {
+            let refund = await stripe.refund(request: request, idempotency_key: key);
+            refund.id() + (if refund.replayed(): " replayed" else: "");
+        }
+        catch failure is StripeFailure {
+            Outcome().text(failure);
+        };
+    }
+
+    async of_session(stripe is Stripe, id is string) is string {
+        try {
+            (await stripe.session(id)).id();
+        }
+        catch failure is StripeFailure {
+            Outcome().text(failure);
+        };
+    }
+
+    text(failure is StripeFailure) is string {
+        try {
+            throw failure;
+        }
+        catch StripeFailure.ambiguous(key, reason) {
+            "ambiguous " + key + " (" + reason + ")";
+        }
+        catch StripeFailure.rate_limited(request) {
+            "rate_limited " + request;
+        }
+        catch StripeFailure.unauthorized(request) {
+            "unauthorized " + request;
+        }
+        catch StripeFailure.declined(code, decline, message, _request) {
+            "declined " + code + " " + decline + " " + message;
+        }
+        catch StripeFailure.idempotency(status, _message, _request) {
+            "idempotency " + status.string();
+        }
+        catch StripeFailure.api(status, kind, code, _message, param, _request) {
+            status.string() + " " + kind + " " + code + " " + param;
+        }
+        catch StripeFailure.malformed(reason) {
+            "malformed " + reason;
+        };
+    }
+}
+
+async test "a checkout session is created, read back, and its payment checked" {
+    let fixture = await Servers().fake();
+    let stripe = fixture.stripe();
+    let session = await stripe.checkout(
+        request: Order().checkout(2000),
+        idempotency_key: "order-7-v1"
+    );
+    test.is(session.id(), "cs_test_1");
+    test.is(session.url(), "https://checkout.stripe.com/c/pay/cs_test_1");
+    test.ok(session.status() == SessionStatus.open);
+    test.ok(session.payment() == PaymentState.unpaid);
+    test.is(session.amount_total(), 4000);
+    test.is(session.reference(), "order-7");
+    test.is(session.request_id(), "req_test");
+    test.ok(!session.replayed());
+    test.ok(
+        fixture.api().seen()[0].starts_with(
+            "POST /v1/checkout/sessions order-7-v1 mode=payment&success_url=https%3A%2F%2Fexample.com%2Fok"
+        )
+    );
+    let paid = await stripe.session("cs_test_paid");
+    test.ok(paid.status() == SessionStatus.complete);
+    test.ok(paid.payment() == PaymentState.paid);
+    let payment = await stripe.payment(paid.payment_intent());
+    test.ok(payment.succeeded());
+    test.is(payment.received(), 2000);
+    // A call without a key gets a fresh one.
+    await stripe.checkout(request: Order().checkout(100));
+    test.is(fixture.api().seen()[3].split(" ")[2].length(), 32);
+    await fixture.close();
+}
+
+async test "a repeated idempotency key replays the first answer and refuses other parameters" {
+    let fixture = await Servers().fake();
+    let stripe = fixture.stripe();
+    let first = await stripe.checkout(request: Order().checkout(2000), idempotency_key: "order-8");
+    let again = await stripe.checkout(request: Order().checkout(2000), idempotency_key: "order-8");
+    test.is(again.id(), first.id());
+    test.ok(again.replayed());
+    test.is(fixture.api().sessions(), 1);
+    test.is(
+        await Outcome().of_checkout(stripe, Order().checkout(2500), "order-8"),
+        "idempotency 400"
+    );
+    await fixture.close();
+}
+
+async test "an ambiguous timeout is retried with its key and pays once" {
+    let fixture = await Servers().fake();
+    let hasty = fixture.stripe("sk_test_fake", Duration(seconds: rat(3, 10)));
+    test.is(
+        await Outcome().of_checkout(hasty, Order().checkout(4040), "order-9"),
+        "ambiguous order-9 (no answer within the timeout)"
+    );
+    // The first attempt did land: the retry with the same key gets it back.
+    let retried = await fixture.stripe().checkout(
+        request: Order().checkout(4040),
+        idempotency_key: "order-9"
+    );
+    test.is(retried.id(), "cs_test_1");
+    test.ok(retried.replayed());
+    test.is(fixture.api().sessions(), 1);
+    // A 5xx is ambiguous too, with the key it used.
+    test.is(
+        await Outcome().of_checkout(fixture.stripe(), Order().checkout(5000), "order-10"),
+        "ambiguous order-10 (HTTP 500)"
+    );
+    await fixture.close();
+}
+
+async test "a refund is made once: a duplicate replays, a second fails, a decline is typed" {
+    let fixture = await Servers().fake();
+    let stripe = fixture.stripe();
+    let refund = await stripe.refund(
+        request: RefundRequest(payment_intent: "pi_test_1", reason: "requested_by_customer"),
+        idempotency_key: "refund-1"
+    );
+    test.ok(refund.status() == RefundStatus.succeeded);
+    test.is(refund.amount(), 2000);
+    test.is(refund.payment_intent(), "pi_test_1");
+    test.is(
+        await Outcome().of_refund(
+            stripe,
+            RefundRequest(payment_intent: "pi_test_1", reason: "requested_by_customer"),
+            "refund-1"
+        ),
+        "re_test_1 replayed"
+    );
+    test.is(
+        await Outcome().of_refund(stripe, RefundRequest(payment_intent: "pi_test_1"), "refund-2"),
+        "400 invalid_request_error charge_already_refunded "
+    );
+    test.is(
+        await Outcome().of_refund(stripe, RefundRequest(payment_intent: "pi_card"), "refund-3"),
+        "declined card_declined insufficient_funds Your card has insufficient funds."
+    );
+    await fixture.close();
+}
+
+async test "a wrong key, rate limits and missing objects are distinct failures" {
+    let fixture = await Servers().fake();
+    test.is(
+        await Outcome().of_session(
+            fixture.stripe("sk_test_other", Duration(seconds: 10.rat())),
+            "cs_test_paid"
+        ),
+        "unauthorized req_test"
+    );
+    test.is(
+        await Outcome().of_checkout(
+            fixture.stripe(),
+            Order().checkout(2000, "https://example.com/rate"),
+            "order-11"
+        ),
+        "rate_limited req_test"
+    );
+    test.is(
+        await Outcome().of_session(fixture.stripe(), "cs_test_missing"),
+        "404 invalid_request_error resource_missing id"
+    );
+    // Nothing listens on port 1: the connection fails, which is ambiguous.
+    let nowhere = Stripe(
+        key: "sk_test_fake",
+        base: "http://127.0.0.1:1",
+        client: HttpClient(endpoints: LoopbackEndpoints())
+    );
+    test.is(
+        await Outcome().of_checkout(nowhere, Order().checkout(2000), "order-12"),
+        "ambiguous order-12 (the connection failed)"
+    );
+    await fixture.close();
+}
+
+// Records the events it is given; fails the first time when told to.
+hidden object Recorder does StripeEventHandling {
+    has events is Atomic<@string>;
+    has failing is Atomic<bool>;
+
+    Recorder(failing is bool) {
+        let none_yet is @string = [];
+        events = Atomic(none_yet);
+        self.failing = Atomic(failing);
+    }
+
+    async handled(event is StripeEvent) is void {
+        if failing.value() {
+            failing.replace(false);
+            throw StripeFailure.malformed("the database is down");
+        }
+        events.replace(events.value() + [event.id() + " " + event.session().reference()]);
+    }
+
+    events() is @string {
+        events.value();
+    }
+}
+
+hidden object Delivery {
+    has port is int;
+
+    Delivery(port is int) {
+        self.port = port;
+    }
+
+    // Posts body signed with secret now; the endpoint's status.
+    async status(body is string, secret is string) is int {
+        let stamp = SystemClock().instant().unix_duration()::Span::seconds.int().string();
+        let signature = Hmac(
+            HmacHash.sha256,
+            SecretBytes(Utf8Encoded(secret).bytes()),
+            Utf8Encoded(stamp + "." + body).bytes()
+        ).hex();
+        let client = HttpClient(endpoints: LoopbackEndpoints());
+        let reply = await client.response(
+            Request(
+                url: "http://127.0.0.1:" + port.string() + "/stripe/webhook",
+                method: Method.post,
+                content: BytesBody(
+                    bytes: Utf8Encoded(body).bytes(),
+                    media_type: "application/json"
+                ),
+                headers: Headers(
+                    Header(name: "Stripe-Signature", value: "t=" + stamp + ",v1=" + signature)
+                )
+            )
+        );
+        await reply.text();
+        StatusCode(reply::Head::status).number();
+    }
+}
+
+async test "a webhook endpoint processes each event once and refuses forged deliveries" {
+    let recorder = Recorder(false);
+    let server = await Servers().started(
+        StripeWebhookHandling(webhook: StripeWebhook(secret: "whsec_test_secret"), events: recorder)
+    );
+    let delivery = Delivery(server::Local::port);
+    let event = "{\"id\":\"evt_1\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_test_1\",\"client_reference_id\":\"order-7\"}}}";
+    test.is(await delivery.status(event, "whsec_test_secret"), 200);
+    test.is(await delivery.status(event, "whsec_test_secret"), 200);
+    test.is(recorder.events(), ["evt_1 order-7"]);
+    test.is(await delivery.status(event.replace("evt_1", "evt_2"), "whsec_forged"), 400);
+    test.is(recorder.events().size(), 1);
+    await server.drain(limit: Duration(seconds: 10.rat()));
+}
+
+async test "work that fails answers 500, and the redelivery is processed" {
+    let recorder = Recorder(true);
+    let server = await Servers().started(
+        StripeWebhookHandling(
+            webhook: StripeWebhook(secret: "whsec_test_secret"),
+            events: recorder,
+            processed: ProcessedEvents(capacity: 100)
+        )
+    );
+    let delivery = Delivery(server::Local::port);
+    let event = "{\"id\":\"evt_3\",\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_test_3\",\"client_reference_id\":\"order-9\"}}}";
+    test.is(await delivery.status(event, "whsec_test_secret"), 500);
+    test.is(await delivery.status(event, "whsec_test_secret"), 200);
+    test.is(recorder.events(), ["evt_3 order-9"]);
+    await server.drain(limit: Duration(seconds: 10.rat()));
+}
