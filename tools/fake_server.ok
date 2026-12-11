@@ -1,0 +1,36 @@
+module fake_server;
+
+// Serves the fake Stripe API of tests/fake.ok on 127.0.0.1, writes its port to
+// the file given as the first argument, and stops when the second file exists
+// or after 60 seconds.
+
+import "tests/fake" take FakeStripe;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "net/tcp" take TcpListening;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+import "fs/file" take File, FileMode;
+import "fs/entry" take FileEntry;
+import "fs/path" take Path;
+import "cli/arguments" take ProcessArguments;
+
+async main() is int {
+    let arguments = ProcessArguments().strings();
+    let clock = SystemClock();
+    let server = HttpServer(
+        listener: await TcpListening(port: 0).listener(),
+        handling: FakeStripe(clock),
+        policy: ServerPolicy(),
+        clock: clock
+    ).started();
+    File(path: Path(arguments[0]), mode: FileMode.writing).text().write(
+        server::Local::port.string()
+    );
+    for 0..600 -> _tick {
+        last if FileEntry(path: Path(arguments[1])).existence();
+        await clock.wait(Duration(seconds: rat(1, 10)));
+    }
+    await server.drain(limit: Duration(seconds: 2.rat()));
+    0;
+}

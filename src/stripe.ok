@@ -1,0 +1,1080 @@
+module stripe;
+
+// A typed client of the Stripe API for hosted Checkout, payment status and
+// refunds, and verified, deduplicated webhook events. Card data never passes
+// through Okkama: the customer pays on Stripe's Checkout page.
+//
+//     let stripe = Stripe(key: Environment().text("STRIPE_SECRET_KEY"));   // sk_test_… only, unless live: true
+//     let order_key = IdempotencyKey().text();                             // keep it with the order
+//     let session = await stripe.checkout(request: CheckoutRequest(…), idempotency_key: order_key);
+//     session.url();                                                       // send the customer there
+//
+// Every POST carries an Idempotency-Key. When the outcome is unknown (no
+// answer in time, a lost connection, a 5xx) the call throws
+// StripeFailure.ambiguous with the key it used: retry with that same key and
+// Stripe answers with the first result instead of acting twice.
+//
+//     let webhook = StripeWebhook(secret: Environment().text("STRIPE_WEBHOOK_SECRET"));
+//     let event = webhook.event(signature_header, raw_body);               // WebhookFailure unless signed and recent
+//
+// StripeWebhookHandling serves an endpoint: it verifies the raw body, drops
+// deliveries it has already processed and hands each new event to your
+// StripeEventHandling once. The secret key goes only in the Authorization
+// header and never into a failure.
+
+import "json" take Json, JsonKind, ParsedJson;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging;
+import "http/message" take Request, Response;
+import "http/method" take Method;
+import "http/body" take FormBody, TextBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "url/query" take QueryParameter, QueryParameters;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/secret" take SecretBytes;
+import "crypto/constant_time" take ConstantTimeEqual;
+import "crypto/nonce" take Entropy, SystemEntropy;
+import "encoding/hex" take HexEncoded, HexDecoded;
+import "encoding/utf" take Utf8Encoded;
+import "time/clock" take Timing, SystemClock, Instant, MonotonicInstant;
+import "time/duration" take Duration;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+import "strings/parse" take Number;
+
+// Why a call failed.
+enum StripeFailure is Error = (
+    // The outcome is unknown: no answer in time, a lost connection or a 5xx.
+    // Retry with idempotency_key ("" for a read, which is safe to repeat).
+    ambiguous(idempotency_key is string, reason is string),
+    // HTTP 429: too many requests; back off and retry.
+    rate_limited(request_id is string),
+    // HTTP 401: a missing, wrong or revoked key.
+    unauthorized(request_id is string),
+    // HTTP 402: the card or payment was declined.
+    declined(code is string, decline_code is string, message is string, request_id is string),
+    // The idempotency key was reused with other parameters (400), or a
+    // request with it is still running (409).
+    idempotency(status is int, message is string, request_id is string),
+    // Any other failed status, with the API's error type, code, message and parameter.
+    api(
+        status is int,
+        kind is string,
+        code is string,
+        message is string,
+        param is string,
+        request_id is string
+    ),
+    // An answer that is not what the API documents, or a request this
+    // package refuses to send.
+    malformed(reason is string)
+);
+
+// The client.
+object Stripe {
+    has key, base, version is string;
+    has client is Exchanging;
+    has timeout is Duration;
+    has clock is Timing;
+    has entropy is Entropy;
+
+    // The API at base (https://api.stripe.com) with a secret or restricted
+    // key; test keys only (sk_test_, rk_test_) unless live. version pins the
+    // Stripe-Version header ("" for the account's default); a call without
+    // an answer within timeout is ambiguous.
+    Stripe(
+        key is string,
+        base is string = "https://api.stripe.com",
+        version is string = "",
+        client is Exchanging = HttpClient(),
+        timeout is Duration = Duration(seconds: 30.rat()),
+        clock is Timing = SystemClock(),
+        entropy is Entropy = SystemEntropy(),
+        live is bool = false
+    ) {
+        confirm key != "" else throw StripeFailure.malformed("an empty API key");
+        confirm live || key.starts_with("sk_test_") || key.starts_with("rk_test_")
+            else throw StripeFailure.malformed("a live key; pass live: true to use one");
+        self.key = key;
+        self.base = base;
+        self.version = version;
+        self.client = client;
+        self.timeout = timeout;
+        self.clock = clock;
+        self.entropy = entropy;
+    }
+
+    // A hosted Checkout Session for request; a fresh idempotency key when "" is given.
+    async checkout(request is CheckoutRequest, idempotency_key is string = "") is CheckoutSession {
+        let answered = await self.answer(
+            Method.post,
+            "/v1/checkout/sessions",
+            request.fields(),
+            idempotency_key
+        );
+        CheckoutSession(answered.json(), answered.request_id(), answered.replayed());
+    }
+
+    // The Checkout Session id, as it is now.
+    async session(id is string) is CheckoutSession {
+        let answered = await self.answer(Method.get, "/v1/checkout/sessions/" + id, [], "");
+        CheckoutSession(answered.json(), answered.request_id(), false);
+    }
+
+    // The PaymentIntent id, as it is now.
+    async payment(id is string) is PaymentIntent {
+        let answered = await self.answer(Method.get, "/v1/payment_intents/" + id, [], "");
+        PaymentIntent(answered.json());
+    }
+
+    // A refund for request; a fresh idempotency key when "" is given.
+    async refund(request is RefundRequest, idempotency_key is string = "") is Refund {
+        let answered = await self.answer(
+            Method.post,
+            "/v1/refunds",
+            request.fields(),
+            idempotency_key
+        );
+        Refund(answered.json(), answered.request_id(), answered.replayed());
+    }
+
+    // Any other call: method on path (/v1/…) with form fields; the answer as
+    // JSON. A POST gets a fresh idempotency key when "" is given.
+    async call(
+        method is Method,
+        path is string,
+        fields is @QueryParameter = [],
+        idempotency_key is string = ""
+    ) is Json {
+        (await self.answer(method, path, fields, idempotency_key)).json();
+    }
+
+    hidden async answer(
+        method is Method,
+        path is string,
+        fields is @QueryParameter,
+        idempotency_key is string
+    ) is StripeAnswered {
+        let posting = method == Method.post;
+        let key = if posting && idempotency_key == "" {
+            IdempotencyKey(entropy).text();
+        }
+        else if posting {
+            idempotency_key;
+        }
+        else {
+            "";
+        };
+        let request = self.request(method, path, fields, key);
+        let fetched = try {
+            await Within(origin: self.fetched(request), limit: timeout, clock: clock).outcome();
+        }
+        catch e is TimedOut {
+            throw StripeFailure.ambiguous(key, "no answer within the timeout");
+        }
+        catch e is Error {
+            throw StripeFailure.ambiguous(key, "the connection failed");
+        };
+        fetched.checked(key);
+    }
+
+    hidden async fetched(request is Request) is StripeAnswered {
+        let reply = await client.response(request);
+        let headers = reply::Head::headers;
+        StripeAnswered(
+            status: StatusCode(reply::Head::status).number(),
+            request_id: headers.maybe("request-id").text() else "",
+            replayed: (headers.maybe("idempotent-replayed").text() else "") == "true",
+            text: await reply.text()
+        );
+    }
+
+    hidden request(
+        method is Method,
+        path is string,
+        fields is @QueryParameter,
+        key is string
+    ) is Request {
+        let authorized is @Header = [Header(name: "Authorization", value: "Bearer " + self.key)];
+        let pinned is @Header = if version == "": [] else: [
+            Header(name: "Stripe-Version", value: version)
+        ];
+        let keyed is @Header = if key == "": [] else: [Header(name: "Idempotency-Key", value: key)];
+        let headers = Headers(entries: authorized + pinned + keyed);
+        if method == Method.post {
+            Request(
+                url: base + path,
+                method: method,
+                content: FormBody(QueryParameters(entries: fields)),
+                headers: headers
+            );
+        }
+        else {
+            Request(url: base + path, method: method, headers: headers);
+        }
+    }
+}
+
+// A fresh idempotency key: 128 random bits in hex. Make one per order or
+// operation, keep it with the order, and reuse it on every retry.
+object IdempotencyKey {
+    has entropy is Entropy;
+
+    // A key from entropy (the system's random source by default).
+    IdempotencyKey(entropy is Entropy = SystemEntropy()) {
+        self.entropy = entropy;
+    }
+
+    // The key.
+    text() is string {
+        HexEncoded(entropy.bytes(16)).string();
+    }
+}
+
+// What a hosted Checkout Session sells, and where the customer goes after.
+object CheckoutRequest {
+    has success, cancel, reference, email is string;
+    has items is @CheckoutItem;
+    has extra is @QueryParameter;
+
+    // A one-off payment for items; the customer returns to success_url or
+    // cancel_url. reference (client_reference_id) ties the session to your
+    // order; extra adds any other Checkout parameter as form fields.
+    CheckoutRequest(
+        items is @CheckoutItem,
+        success_url is string,
+        cancel_url is string,
+        reference is string = "",
+        customer_email is string = "",
+        extra is @QueryParameter = []
+    ) {
+        confirm items.size() > 0 else throw StripeFailure.malformed("a checkout needs items");
+        confirm success_url != "" && cancel_url != ""
+            else throw StripeFailure.malformed("a checkout needs success_url and cancel_url");
+        self.items = items;
+        success = success_url;
+        cancel = cancel_url;
+        self.reference = reference;
+        email = customer_email;
+        self.extra = extra;
+    }
+
+    // The form fields.
+    fields() is @QueryParameter {
+        let base_fields is @QueryParameter = [
+            QueryParameter("mode", "payment"),
+            QueryParameter("success_url", success),
+            QueryParameter("cancel_url", cancel)
+        ];
+        let lines is @QueryParameter = (0..items.size()).reduce([]) -> all, index {
+            let these is @QueryParameter = items[index].fields(
+                "line_items[" + index.string() + "]"
+            );
+            all + these;
+        };
+        let referenced is @QueryParameter = if reference == "": [] else: [
+            QueryParameter("client_reference_id", reference)
+        ];
+        let addressed is @QueryParameter = if email == "": [] else: [
+            QueryParameter("customer_email", email)
+        ];
+        base_fields + lines + referenced + addressed + extra;
+    }
+}
+
+// One line of a Checkout Session.
+object CheckoutItem {
+    has price, name, currency is string;
+    has amount, quantity is int;
+
+    // quantity of a Price created in Stripe (price_…).
+    CheckoutItem(price is string, quantity is int = 1) {
+        confirm price != "" && quantity > 0
+            else throw StripeFailure.malformed("an item needs a price and a positive quantity");
+        self.price = price;
+        name = "";
+        currency = "";
+        amount = 0;
+        self.quantity = quantity;
+    }
+
+    // quantity of a product named name at unit_amount minor units (cents) of currency.
+    CheckoutItem(name is string, unit_amount is int, currency is string, quantity is int = 1) {
+        confirm name != "" && unit_amount >= 0 && currency != "" && quantity > 0
+            else throw StripeFailure.malformed(
+                "an item needs a name, an amount, a currency and a positive quantity"
+            );
+        price = "";
+        self.name = name;
+        self.currency = currency;
+        amount = unit_amount;
+        self.quantity = quantity;
+    }
+
+    // The form fields under prefix.
+    fields(prefix is string) is @QueryParameter {
+        let counted is @QueryParameter = [
+            QueryParameter(prefix + "[quantity]", quantity.string())
+        ];
+        if price != "" {
+            [QueryParameter(prefix + "[price]", price)] + counted;
+        }
+        else {
+            [
+                QueryParameter(prefix + "[price_data][currency]", currency),
+                QueryParameter(prefix + "[price_data][unit_amount]", amount.string()),
+                QueryParameter(prefix + "[price_data][product_data][name]", name)
+            ] + counted;
+        }
+    }
+}
+
+// Whether a Checkout Session is still open.
+enum SessionStatus = (
+    // The customer can still pay.
+    open,
+    // The customer finished; see payment().
+    complete,
+    // It expired unpaid.
+    expired,
+    // A status this package does not know.
+    other
+);
+
+// Whether a Checkout Session is paid.
+enum PaymentState = (
+    // The funds are available.
+    paid,
+    // Not paid (yet).
+    unpaid,
+    // Nothing to pay.
+    no_payment_required,
+    // A state this package does not know.
+    other
+);
+
+// A hosted Checkout Session.
+object CheckoutSession {
+    has json is Json;
+    has request is string;
+    has repeated is bool;
+
+    // The session object; request_id and whether Stripe replayed it for a
+    // repeated idempotency key.
+    CheckoutSession(json is Json, request_id is string = "", replayed is bool = false) {
+        confirm json.kind() == JsonKind.object_value && json.has("id")
+            else throw StripeFailure.malformed("a checkout session without id");
+        self.json = json;
+        request = request_id;
+        repeated = replayed;
+    }
+
+    // Its id (cs_…).
+    id() is string {
+        json.text("id");
+    }
+
+    // The page to send the customer to, or "" once it is closed.
+    url() is string {
+        StripeText(json).of("url");
+    }
+
+    // Whether it is open, complete or expired.
+    status() is SessionStatus {
+        let status = StripeText(json).of("status");
+        if status == "open" {
+            SessionStatus.open;
+        }
+        else if status == "complete" {
+            SessionStatus.complete;
+        }
+        else if status == "expired" {
+            SessionStatus.expired;
+        }
+        else {
+            SessionStatus.other;
+        }
+    }
+
+    // Whether it is paid.
+    payment() is PaymentState {
+        let state = StripeText(json).of("payment_status");
+        if state == "paid" {
+            PaymentState.paid;
+        }
+        else if state == "unpaid" {
+            PaymentState.unpaid;
+        }
+        else if state == "no_payment_required" {
+            PaymentState.no_payment_required;
+        }
+        else {
+            PaymentState.other;
+        }
+    }
+
+    // The PaymentIntent's id, or "" before there is one.
+    payment_intent() is string {
+        if json.has("payment_intent")
+            && json.get("payment_intent").kind() == JsonKind.object_value {
+            json.get("payment_intent").text("id");
+        }
+        else {
+            StripeText(json).of("payment_intent");
+        }
+    }
+
+    // Your client_reference_id, or "".
+    reference() is string {
+        StripeText(json).of("client_reference_id");
+    }
+
+    // The total in minor units, or 0.
+    amount_total() is int {
+        json.maybe("amount_total").int() else 0;
+    }
+
+    // Whether Stripe answered a repeated idempotency key with the first result.
+    replayed() is bool {
+        repeated;
+    }
+
+    // The request-id, or "".
+    request_id() is string {
+        request;
+    }
+}
+
+// A PaymentIntent.
+object PaymentIntent {
+    has json is Json;
+
+    // The payment_intent object.
+    PaymentIntent(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("id") && json.has("status")
+            else throw StripeFailure.malformed("a payment intent without id or status");
+        self.json = json;
+    }
+
+    // Its id (pi_…).
+    id() is string {
+        json.text("id");
+    }
+
+    // Its status as Stripe names it (succeeded, processing, requires_payment_method, …).
+    status() is string {
+        json.text("status");
+    }
+
+    // Whether the payment succeeded.
+    succeeded() is bool {
+        self.status() == "succeeded";
+    }
+
+    // The amount in minor units.
+    amount() is int {
+        json.maybe("amount").int() else 0;
+    }
+
+    // The amount received in minor units.
+    received() is int {
+        json.maybe("amount_received").int() else 0;
+    }
+
+    // The three-letter currency, lower case.
+    currency() is string {
+        StripeText(json).of("currency");
+    }
+}
+
+// What to refund.
+object RefundRequest {
+    has intent, reason is string;
+    has amount is int;
+
+    // A refund of the PaymentIntent payment_intent: amount minor units (0
+    // for all of it), with a reason (duplicate, fraudulent,
+    // requested_by_customer) or "".
+    RefundRequest(payment_intent is string, amount is int = 0, reason is string = "") {
+        confirm payment_intent != "" && amount >= 0
+            else throw StripeFailure.malformed(
+                "a refund needs a payment intent and an amount of 0 or more"
+            );
+        intent = payment_intent;
+        self.amount = amount;
+        self.reason = reason;
+    }
+
+    // The form fields.
+    fields() is @QueryParameter {
+        let named is @QueryParameter = [QueryParameter("payment_intent", intent)];
+        let sized is @QueryParameter = if amount == 0: [] else: [
+            QueryParameter("amount", amount.string())
+        ];
+        let explained is @QueryParameter = if reason == "": [] else: [
+            QueryParameter("reason", reason)
+        ];
+        named + sized + explained;
+    }
+}
+
+// Where a refund stands.
+enum RefundStatus = (
+    // Sent, not settled yet.
+    pending,
+    // Settled.
+    succeeded,
+    // It failed: failure_reason().
+    failed,
+    // It was canceled.
+    canceled,
+    // The customer must act.
+    requires_action,
+    // A status this package does not know.
+    other
+);
+
+// A refund.
+object Refund {
+    has json is Json;
+    has request is string;
+    has repeated is bool;
+
+    // The refund object; request_id and whether Stripe replayed it.
+    Refund(json is Json, request_id is string = "", replayed is bool = false) {
+        confirm json.kind() == JsonKind.object_value && json.has("id")
+            else throw StripeFailure.malformed("a refund without id");
+        self.json = json;
+        request = request_id;
+        repeated = replayed;
+    }
+
+    // Its id (re_…).
+    id() is string {
+        json.text("id");
+    }
+
+    // Where it stands.
+    status() is RefundStatus {
+        let status = StripeText(json).of("status");
+        if status == "pending" {
+            RefundStatus.pending;
+        }
+        else if status == "succeeded" {
+            RefundStatus.succeeded;
+        }
+        else if status == "failed" {
+            RefundStatus.failed;
+        }
+        else if status == "canceled" {
+            RefundStatus.canceled;
+        }
+        else if status == "requires_action" {
+            RefundStatus.requires_action;
+        }
+        else {
+            RefundStatus.other;
+        }
+    }
+
+    // The amount in minor units.
+    amount() is int {
+        json.maybe("amount").int() else 0;
+    }
+
+    // The refunded PaymentIntent's id.
+    payment_intent() is string {
+        StripeText(json).of("payment_intent");
+    }
+
+    // Why it failed, or "".
+    failure_reason() is string {
+        StripeText(json).of("failure_reason");
+    }
+
+    // Whether Stripe answered a repeated idempotency key with the first result.
+    replayed() is bool {
+        repeated;
+    }
+
+    // The request-id, or "".
+    request_id() is string {
+        request;
+    }
+}
+
+// Why a webhook delivery was refused.
+enum WebhookFailure is Error = (
+    // No Stripe-Signature header.
+    unsigned,
+    // A Stripe-Signature header without t= or v1=.
+    malformed_signature,
+    // No v1 signature matches: another secret, or a changed body.
+    mismatch,
+    // Signed this many seconds ago, more than the tolerance: perhaps a replay.
+    stale(age is int),
+    // A signed body that is not an event.
+    malformed(reason is string)
+);
+
+// Verifies webhook deliveries of one endpoint.
+object StripeWebhook {
+    has secret is string;
+    has tolerance is Duration;
+    has clock is Timing;
+
+    // The endpoint's signing secret (whsec_…); deliveries signed more than
+    // tolerance ago are refused.
+    StripeWebhook(
+        secret is string,
+        tolerance is Duration = Duration(seconds: 300.rat()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm secret != "" else throw WebhookFailure.malformed("an empty signing secret");
+        self.secret = secret;
+        self.tolerance = tolerance;
+        self.clock = clock;
+    }
+
+    // The event of a delivery: signature is the Stripe-Signature header
+    // ("" when absent) and body the raw request body, exactly as received.
+    event(signature is string, body is @byte) is StripeEvent {
+        confirm signature != "" else throw WebhookFailure.unsigned;
+        let parts is @string = signature.split(",");
+        let stamps is @string = parts.filter() -> part {
+            part.starts_with("t=");
+        }.map() -> part {
+            part.slice(2, part.length());
+        };
+        let signatures is @string = parts.filter() -> part {
+            part.starts_with("v1=");
+        }.map() -> part {
+            part.slice(3, part.length());
+        };
+        confirm stamps.size() == 1 && signatures.size() > 0
+            else throw WebhookFailure.malformed_signature;
+        let stamp = try {
+            Number(stamps[0]).int();
+        }
+        catch e is Error {
+            throw WebhookFailure.malformed_signature;
+        };
+        let expected = Hmac(
+            HmacHash.sha256,
+            SecretBytes(Utf8Encoded(secret).bytes()),
+            Utf8Encoded(stamps[0] + ".").bytes() + body
+        ).bytes();
+        let matched = signatures.filter() -> given {
+            let decoded = try {
+                HexDecoded(given).bytes();
+            }
+            catch e is Error {
+                [];
+            };
+            decoded.size() == expected.size() && ConstantTimeEqual(decoded, expected).matches();
+        };
+        confirm matched.size() > 0 else throw WebhookFailure.mismatch;
+        let now = clock.instant().unix_duration()::Span::seconds.int();
+        let age = now - stamp;
+        confirm age <= tolerance::Span::seconds.int() else throw WebhookFailure.stale(age);
+        let parsed = try {
+            ParsedJson(body).root();
+        }
+        catch e is Error {
+            throw WebhookFailure.malformed("a body that is not JSON");
+        };
+        StripeEvent(parsed);
+    }
+}
+
+// An event of a webhook delivery.
+object StripeEvent {
+    has json is Json;
+
+    // The event object.
+    StripeEvent(json is Json) {
+        confirm json.kind() == JsonKind.object_value
+            && json.has("id")
+            && json.has("type")
+            && json.has("data")
+            && json.get("data").has("object")
+            else throw WebhookFailure.malformed("an event without id, type or data.object");
+        self.json = json;
+    }
+
+    // Its id (evt_…), the key for deduplication.
+    id() is string {
+        json.text("id");
+    }
+
+    // Its type (checkout.session.completed, refund.updated, …).
+    type() is string {
+        json.text("type");
+    }
+
+    // When it happened, in Unix seconds.
+    created() is int {
+        json.maybe("created").int() else 0;
+    }
+
+    // Whether it happened in live mode.
+    livemode() is bool {
+        json.maybe("livemode").boolean() else false;
+    }
+
+    // The API version its object is rendered in.
+    api_version() is string {
+        StripeText(json).of("api_version");
+    }
+
+    // The object it is about (data.object).
+    object() is Json {
+        json.get("data").get("object");
+    }
+
+    // The Checkout Session of a checkout.session.* event.
+    session() is CheckoutSession {
+        confirm self.type().starts_with("checkout.session.")
+            else throw WebhookFailure.malformed(self.type() + " is not about a checkout session");
+        CheckoutSession(self.object());
+    }
+}
+
+// The ids of the events processed so far, the last capacity of them, so a
+// delivery Stripe repeats is processed once. It lives in memory: a service
+// with several instances or restarts records ids in its database instead,
+// in the same transaction as the work.
+object ProcessedEvents {
+    has capacity is int;
+    has ids is Atomic<@string>;
+
+    // Remembers the last capacity ids.
+    ProcessedEvents(capacity is int = 10000) {
+        confirm capacity > 0 else throw WebhookFailure.malformed("capacity must be positive");
+        self.capacity = capacity;
+        let none_yet is @string = [];
+        ids = Atomic(none_yet);
+    }
+
+    // Whether event is new; a new one is recorded at once, so a concurrent
+    // duplicate sees it.
+    first(event is StripeEvent) is bool {
+        let known = ids.value();
+        if known.contains(event.id()) {
+            return false;
+        }
+        let kept = if known.size() >= capacity: known.slice(
+            known.size() - capacity + 1,
+            known.size()
+        ) else: known;
+        ids.replace(kept + [event.id()]);
+        true;
+    }
+
+    // Forgets event, so its next delivery is processed: for work that failed.
+    forget(event is StripeEvent) is void {
+        ids.replace(ids.value().filter() -> id {
+            id != event.id();
+        });
+    }
+}
+
+// What to do with each new event.
+role StripeEventHandling {
+    // Processes event; a throw makes the endpoint answer 500, so Stripe
+    // delivers it again. Keep it short: enqueue long work.
+    async handled(event is StripeEvent) is void;
+}
+
+// A webhook endpoint: verifies each delivery's raw body, answers 400 to one
+// that is not genuine, 200 at once to one already processed, and otherwise
+// hands the event to events and answers 200 (500 when it throws).
+object StripeWebhookHandling does Handling {
+    has webhook is StripeWebhook;
+    has events is StripeEventHandling;
+    has processed is ProcessedEvents;
+
+    // Deliveries checked by webhook, deduplicated by processed, given to events.
+    StripeWebhookHandling(
+        webhook is StripeWebhook,
+        events is StripeEventHandling,
+        processed is ProcessedEvents = ProcessedEvents()
+    ) {
+        self.webhook = webhook;
+        self.events = events;
+        self.processed = processed;
+    }
+
+    // Answers one delivery.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.bytes(1048576);
+        let signature = request::Head::headers.maybe("Stripe-Signature").text() else "";
+        let event = try {
+            webhook.event(signature, body);
+        }
+        catch e is WebhookFailure {
+            return self.answered(400, "refused");
+        };
+        if !processed.first(event) {
+            return self.answered(200, "duplicate");
+        }
+        let failed = try {
+            await events.handled(event);
+            false;
+        }
+        catch e is Error {
+            true;
+        };
+        if failed {
+            processed.forget(event);
+            return self.answered(500, "failed");
+        }
+        self.answered(200, "ok");
+    }
+
+    hidden answered(status is int, text is string) is HandlingResult {
+        ResponseHandling(Response(status: StatusCode(status).status(), content: TextBody(text)));
+    }
+}
+
+// An answer of the API, before it is checked.
+hidden object StripeAnswered {
+    has status is int;
+    has request, text is string;
+    has repeated is bool;
+    has parsed is Json;
+
+    StripeAnswered(status is int, request_id is string, replayed is bool, text is string) {
+        self.status = status;
+        request = request_id;
+        repeated = replayed;
+        self.text = text;
+        parsed = Json();
+    }
+
+    StripeAnswered(json is Json, request_id is string, replayed is bool) {
+        status = 200;
+        request = request_id;
+        repeated = replayed;
+        text = "";
+        parsed = json;
+    }
+
+    json() is Json {
+        parsed;
+    }
+
+    request_id() is string {
+        request;
+    }
+
+    replayed() is bool {
+        repeated;
+    }
+
+    // This answer, parsed, or the failure it is; key is the idempotency key used.
+    checked(key is string) is StripeAnswered {
+        let body = try {
+            ParsedJson(text).root();
+        }
+        catch e is Error {
+            Json();
+        };
+        if status >= 200 && status < 300 {
+            confirm body.kind() == JsonKind.object_value
+                else throw StripeFailure.malformed("an answer that is not a JSON object");
+            return StripeAnswered(json: body, request_id: request, replayed: repeated);
+        }
+        if status >= 500 {
+            throw StripeFailure.ambiguous(key, "HTTP " + status.string());
+        }
+        if status == 429 {
+            throw StripeFailure.rate_limited(request);
+        }
+        if status == 401 {
+            throw StripeFailure.unauthorized(request);
+        }
+        let failure = if body.kind() == JsonKind.object_value
+            && body.has("error")
+            && body.get("error").kind() == JsonKind.object_value {
+            body.get("error");
+        }
+        else {
+            Json(fields: []);
+        };
+        let read = StripeText(failure);
+        let message = if read.of("message") == "": "HTTP " + status.string() else: read.of(
+            "message"
+        );
+        if read.of("type") == "idempotency_error" {
+            throw StripeFailure.idempotency(status, message, request);
+        }
+        if status == 402 {
+            throw StripeFailure.declined(
+                read.of("code"),
+                read.of("decline_code"),
+                message,
+                request
+            );
+        }
+        throw StripeFailure.api(
+            status,
+            read.of("type"),
+            read.of("code"),
+            message,
+            read.of("param"),
+            request
+        );
+    }
+}
+
+// A string member of an object, or "" when it is absent, null or not a string.
+hidden object StripeText {
+    has json is Json;
+
+    StripeText(json is Json) {
+        self.json = json;
+    }
+
+    of(name is string) is string {
+        if json.kind() == JsonKind.object_value
+            && json.has(name)
+            && json.get(name).kind() == JsonKind.string_value {
+            json.text(name);
+        }
+        else {
+            "";
+        }
+    }
+}
+
+// A clock at a fixed Unix second, for the tests.
+hidden object FixedSecond does Timing {
+    has second is int;
+
+    FixedSecond(second is int) {
+        self.second = second;
+    }
+
+    instant() is Instant {
+        Instant(origin: Duration(seconds: second.rat()));
+    }
+
+    monotonic_instant() is MonotonicInstant {
+        MonotonicInstant(Duration(seconds: second.rat()));
+    }
+
+    async wait(duration is Duration) is void {}
+}
+
+test "a checkout request says what Stripe reads" {
+    let request = CheckoutRequest(
+        items: [
+            CheckoutItem(name: "T-shirt", unit_amount: 2000, currency: "usd", quantity: 2),
+            CheckoutItem(price: "price_123")
+        ],
+        success_url: "https://example.com/ok",
+        cancel_url: "https://example.com/back",
+        reference: "order-7",
+        extra: [QueryParameter("metadata[order]", "7")]
+    );
+    test.is(
+        QueryParameters(entries: request.fields()).string(),
+        "mode=payment&success_url=https%3A%2F%2Fexample.com%2Fok&cancel_url=https%3A%2F%2Fexample.com%2Fback&line_items%5B0%5D%5Bprice_data%5D%5Bcurrency%5D=usd&line_items%5B0%5D%5Bprice_data%5D%5Bunit_amount%5D=2000&line_items%5B0%5D%5Bprice_data%5D%5Bproduct_data%5D%5Bname%5D=T-shirt&line_items%5B0%5D%5Bquantity%5D=2&line_items%5B1%5D%5Bprice%5D=price_123&line_items%5B1%5D%5Bquantity%5D=1&client_reference_id=order-7&metadata%5Border%5D=7"
+    );
+    test.is(
+        QueryParameters(
+            entries: RefundRequest(payment_intent: "pi_1", amount: 500, reason: "duplicate")
+                .fields()
+        ).string(),
+        "payment_intent=pi_1&amount=500&reason=duplicate"
+    );
+    test.throws(StripeFailure) {
+        Stripe(key: "sk_live_123");
+    };
+    Stripe(key: "sk_live_123", live: true);
+    test.is(IdempotencyKey().text().length(), 32);
+    test.ok(IdempotencyKey().text() != IdempotencyKey().text());
+}
+
+test "a webhook delivery is accepted only when signed with the secret and recent" {
+    let body = Utf8Encoded(
+        "{\"id\":\"evt_1\",\"object\":\"event\",\"type\":\"checkout.session.completed\",\"created\":1765440000,\"livemode\":false,\"api_version\":\"2025-09-30.clover\",\"data\":{\"object\":{\"id\":\"cs_test_1\",\"object\":\"checkout.session\",\"status\":\"complete\",\"payment_status\":\"paid\",\"client_reference_id\":\"order-7\"}}}"
+    ).bytes();
+    // Made with Python's hmac (README, "Tests").
+    let genuine = "t=1765440000,v1=8aeba75090e490ba7209b035c6dc1c80a86a5a9eef20690b6684c05f1831880d";
+    let at = (signature is string, data is @byte, secret is string, second is int) is string {
+        try {
+            let event = StripeWebhook(secret: secret, clock: FixedSecond(second)).event(
+                signature,
+                data
+            );
+            event.type() + " " + event.session().reference();
+        }
+        catch WebhookFailure.unsigned {
+            "unsigned";
+        }
+        catch WebhookFailure.malformed_signature {
+            "malformed signature";
+        }
+        catch WebhookFailure.mismatch {
+            "mismatch";
+        }
+        catch WebhookFailure.stale(age) {
+            "stale " + age.string();
+        }
+        catch WebhookFailure.malformed(reason) {
+            "malformed: " + reason;
+        };
+    };
+    let secret = "whsec_test_secret";
+    test.is(at(genuine, body, secret, 1765440060), "checkout.session.completed order-7");
+    // A rotated secret: one of several v1 signatures matches.
+    test.is(
+        at(
+            "t=1765440000,v1=00ff,v0=abc," + genuine.slice(13, genuine.length()),
+            body,
+            secret,
+            1765440060
+        ),
+        "checkout.session.completed order-7"
+    );
+    test.is(at(genuine, body, "whsec_other", 1765440060), "mismatch");
+    test.is(at(genuine, body + Utf8Encoded(" ").bytes(), secret, 1765440060), "mismatch");
+    test.is(
+        at(genuine.replace("t=1765440000", "t=1765440001"), body, secret, 1765440060),
+        "mismatch"
+    );
+    test.is(at(genuine, body, secret, 1765440000 + 301), "stale 301");
+    test.is(at("", body, secret, 1765440060), "unsigned");
+    test.is(at("v1=8aeb", body, secret, 1765440060), "malformed signature");
+    test.is(at("t=soon,v1=8aeb", body, secret, 1765440060), "malformed signature");
+    test.is(at("t=1765440000,v1=zz", body, secret, 1765440060), "mismatch");
+}
+
+test "an event is processed once, and again after it is forgotten" {
+    let event = StripeEvent(
+        ParsedJson(
+            "{\"id\":\"evt_1\",\"type\":\"refund.updated\",\"data\":{\"object\":{\"id\":\"re_1\"}}}"
+        ).root()
+    );
+    let other = StripeEvent(
+        ParsedJson(
+            "{\"id\":\"evt_2\",\"type\":\"refund.updated\",\"data\":{\"object\":{\"id\":\"re_2\"}}}"
+        ).root()
+    );
+    let processed = ProcessedEvents(capacity: 1);
+    test.ok(processed.first(event));
+    test.ok(!processed.first(event));
+    processed.forget(event);
+    test.ok(processed.first(event));
+    // Past its capacity the oldest id is dropped.
+    test.ok(processed.first(other));
+    test.ok(processed.first(event));
+    test.throws(WebhookFailure) {
+        event.session();
+    };
+}

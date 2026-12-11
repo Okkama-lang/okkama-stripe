@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more, and no job uses a secret or a real API key.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.5"
+
+jobs:
+  okkama:
+    name: Okkama 0.7.5 (fmt, lint, check, unit tests, clean Blade project, quickstart against the fake Stripe API, suites)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok tools/*.ok
+      - name: Lint and check the package
+        run: |
+          okkama lint src/stripe.ok
+          okkama check src/stripe.ok
+      - name: Unit tests
+        run: okkama run -t src/stripe.ok
+      - name: Clean Blade project; sync, check and lint every program
+        run: OKKAMA_OPENAI_CHECK_ONLY=1 scripts/okkama-tests.sh
+      - name: blade build, the quickstart against the fake (output compared), the suites
+        run: scripts/okkama-tests.sh

@@ -1,0 +1,51 @@
+module quickstart;
+
+// Creates a hosted Checkout Session for an order and prints where to send the
+// customer, then asks again with the same idempotency key, as a retry after
+// an ambiguous failure would, and shows Stripe answering with the same
+// session. STRIPE_SECRET_KEY is a test key (sk_test_…); STRIPE_API_BASE
+// another endpoint (the tests' fake). The order reference is the first
+// argument.
+
+import "pkg/stripe/src/stripe" take Stripe, CheckoutRequest, CheckoutItem, StripeFailure;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "os/environment" take Environment;
+import "cli/arguments" take ProcessArguments;
+import "io/stdout" take Stdout, Stderr;
+
+async main() is int {
+    let environment = Environment();
+    let stripe = Stripe(
+        key: environment.text("STRIPE_SECRET_KEY"),
+        base: environment.maybe("STRIPE_API_BASE").text() else "https://api.stripe.com",
+        client: HttpClient(endpoints: AllEndpoints())
+    );
+    let arguments = ProcessArguments().strings();
+    let order = if arguments.size() > 0: arguments[0] else: "order-1";
+    let request = CheckoutRequest(
+        items: [CheckoutItem(name: "Okkama T-shirt", unit_amount: 2000, currency: "usd")],
+        success_url: "https://example.com/orders/" + order + "/paid",
+        cancel_url: "https://example.com/orders/" + order,
+        reference: order
+    );
+    // One key per order, kept with it: every retry of this checkout uses it.
+    let key = "checkout-" + order;
+    let out = Stdout();
+    try {
+        let session = await stripe.checkout(request: request, idempotency_key: key);
+        out.writeln("session ", session.id(), " for ", session.reference());
+        out.writeln("pay at ", session.url());
+        let again = await stripe.checkout(request: request, idempotency_key: key);
+        out.writeln("retry: ", again.id(), if again.replayed(): " (replayed)" else: " (new)");
+        0;
+    }
+    catch StripeFailure.ambiguous(used, reason) {
+        Stderr().writeln("unknown outcome (", reason, "): retry with the key ", used);
+        2;
+    }
+    catch StripeFailure.rate_limited(request_id) {
+        Stderr().writeln("rate limited (", request_id, "): retry later");
+        2;
+    };
+}
