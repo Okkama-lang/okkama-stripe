@@ -9,7 +9,7 @@ A typed [Stripe](https://docs.stripe.com/api) client for Okkama. It covers:
 
 Card data never passes through Okkama: the customer pays on Stripe's Checkout page. The package is pure Okkama over std's HTTP client (0.7.5 or later).
 
-```okkama
+```typescript
 let stripe = Stripe(key: Environment().text("STRIPE_SECRET_KEY"));
 let session = await stripe.checkout(
     request: CheckoutRequest(
@@ -120,7 +120,7 @@ A service with several instances, or one that restarts, should record event ids 
 
 If your handler throws, the endpoint forgets the event and answers 500, so Stripe delivers it again. Keep handlers short: enqueue long work and answer.
 
-```okkama
+```typescript
 object Fulfilment does StripeEventHandling {
     async handled(event is StripeEvent) is void {
         if event.type() == "checkout.session.completed" && event.session().payment() == PaymentState.paid {
